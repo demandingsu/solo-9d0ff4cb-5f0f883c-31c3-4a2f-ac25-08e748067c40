@@ -1,0 +1,12 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: sqlite:////data/cupping.db
+    volumes:
+      - cupping-data:/data
+
+volumes:
+  cupping-data:
