@@ -3,9 +3,10 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .database import engine, get_db
+from .database import begin_write, get_db
 from .models import (
     Arrangement,
     Base,
@@ -32,7 +33,6 @@ from .schemas import (
     TasterOut,
 )
 from .services import (
-    STATE_LOCK,
     batch_names,
     cup_out,
     full_withdrawal,
@@ -46,10 +46,17 @@ from .services import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(engine)
     db = next(get_db())
     try:
-        seed_if_empty(db)
+        # 建表+种子整体放在写事务内：多个服务进程同时启动时，后到者等写锁，
+        # 拿到锁后表与种子都已存在，checkfirst/空检查使其安全跳过。
+        # DDL 必须走当前会话的连接，另开引擎连接会自己等自己的写锁。
+        begin_write(db)
+        Base.metadata.create_all(db.connection(), checkfirst=True)
+        try:
+            seed_if_empty(db)
+        except IntegrityError:
+            db.rollback()
     finally:
         db.close()
     yield
@@ -81,7 +88,7 @@ def index():
 
 @app.post("/admin/reset", summary="清空并重新种子（演示用）")
 def admin_reset(db: Session = Depends(get_db)):
-    reset_and_seed(db, engine)
+    reset_and_seed(db)
     return {"ok": True}
 
 
@@ -161,11 +168,15 @@ def get_group(group_id: int, db: Session = Depends(get_db)):
 
 @app.post("/cups/{code}/pour", summary="按杯码登记实际用豆")
 def register_pour(code: str, payload: PourIn, db: Session = Depends(get_db)):
+    # 写事务串行：拿到锁后按库里最新状态判断，作废旧码不可能再被登记
+    begin_write(db)
     cup = get_cup_or_404(db, code)
     if cup.status == "voided":
+        db.rollback()
         raise HTTPException(409, f"杯码 {cup.code} 已作废，不能登记")
     batch = db.get(BeanBatch, payload.batch_id)
     if batch is None:
+        db.rollback()
         raise HTTPException(404, f"豆批 {payload.batch_id} 不存在")
     cup.actual_batch_id = batch.id
     db.commit()
@@ -176,84 +187,108 @@ def register_pour(code: str, payload: PourIn, db: Session = Depends(get_db)):
 
 @app.post("/submissions", response_model=GroupOut, summary="凭当前三个杯码交杯")
 def submit(payload: SubmitIn, db: Session = Depends(get_db)):
-    with STATE_LOCK:  # 报错与交杯按办成的先后处理
-        codes = [norm(c) for c in payload.cup_codes]
-        if len(set(codes)) != 3:
-            raise HTTPException(409, "三个杯码必须互不相同")
+    # 写事务跨进程串行：锁内按最新状态办成，报错先办成则这里必见 voided/组撤回
+    begin_write(db)
+    codes = [norm(c) for c in payload.cup_codes]
+    if len(set(codes)) != 3:
+        db.rollback()
+        raise HTTPException(409, "三个杯码必须互不相同")
 
-        cups = {c.code: c for c in db.scalars(select(Cup).where(Cup.code.in_(codes)))}
-        missing = [c for c in codes if c not in cups]
-        if missing:
-            raise HTTPException(404, f"杯码不存在: {missing}")
-        voided = [c.code for c in cups.values() if c.status == "voided"]
-        if voided:
-            raise HTTPException(409, f"杯码已作废/撤下，不能再交杯: {voided}")
+    cups = {c.code: c for c in db.scalars(select(Cup).where(Cup.code.in_(codes)))}
+    missing = [c for c in codes if c not in cups]
+    if missing:
+        db.rollback()
+        raise HTTPException(404, f"杯码不存在: {missing}")
+    voided = [c.code for c in cups.values() if c.status == "voided"]
+    if voided:
+        db.rollback()
+        raise HTTPException(409, f"杯码已作废/撤下，不能再交杯: {voided}")
 
-        group_ids = {c.group_id for c in cups.values()}
-        if len(group_ids) != 1:
-            raise HTTPException(409, "三个杯码不属于同一组")
-        group = db.get(Group, group_ids.pop())
-        if group.status == "withdrawn":
-            raise HTTPException(409, f"组 {group.id} 已撤回，撤下的杯码不能再交杯")
-        if group.status == "submitted":
-            raise HTTPException(409, f"组 {group.id} 已交杯，请勿重复提交")
+    group_ids = {c.group_id for c in cups.values()}
+    if len(group_ids) != 1:
+        db.rollback()
+        raise HTTPException(409, "三个杯码不属于同一组")
+    group = db.get(Group, group_ids.pop())
+    if group.status == "withdrawn":
+        db.rollback()
+        raise HTTPException(409, f"组 {group.id} 已撤回，撤下的杯码不能再交杯")
+    if group.status == "submitted":
+        db.rollback()
+        raise HTTPException(409, f"组 {group.id} 已交杯，请勿重复提交")
 
-        current = {c.code for c in group.cups if c.status == "valid"}
-        if set(codes) != current:
-            raise HTTPException(
-                409,
-                f"与出杯单不符：组 {group.id} 当前有效杯码为 {sorted(current)}",
-            )
-        unpoured = sorted(c.code for c in cups.values() if c.actual_batch_id is None)
-        if unpoured:
-            raise HTTPException(409, f"以下杯码尚未登记实际用豆: {unpoured}")
+    current = {c.code for c in group.cups if c.status == "valid"}
+    if set(codes) != current:
+        db.rollback()
+        raise HTTPException(
+            409,
+            f"与出杯单不符：组 {group.id} 当前有效杯码为 {sorted(current)}",
+        )
+    unpoured = sorted(c.code for c in cups.values() if c.actual_batch_id is None)
+    if unpoured:
+        db.rollback()
+        raise HTTPException(409, f"以下杯码尚未登记实际用豆: {unpoured}")
 
-        group.status = "submitted"
-        group.submitted_at = utcnow()
-        db.commit()
-        return group_out(group, batch_names(db))
+    group.status = "submitted"
+    group.submitted_at = utcnow()
+    db.commit()
+    return group_out(group, batch_names(db))
 
 
 # ---------- 报错补冲 ----------
 
 @app.post("/cups/{code}/report", response_model=RepourSheetOut, summary="按杯码报错配错")
 def report_error(code: str, db: Session = Depends(get_db)):
-    with STATE_LOCK:  # 报错与交杯按办成的先后处理
-        cup = get_cup_or_404(db, code)
+    # 写事务跨进程串行：同杯并发报错时，后到者在锁内必能查到先办成的补冲单
+    begin_write(db)
+    cup = get_cup_or_404(db, code)
 
-        # 同一错杯重报 -> 返回原补冲单
-        rep = db.scalar(select(ErrorReport).where(ErrorReport.cup_id == cup.id))
-        if rep is not None:
-            sheet = db.get(RepourSheet, rep.sheet_id)
-            return sheet_out(sheet, note="该杯已报过错，返回原补冲单")
+    # 同一错杯重报 -> 返回原补冲单
+    rep = db.scalar(select(ErrorReport).where(ErrorReport.cup_id == cup.id))
+    if rep is not None:
+        sheet = db.get(RepourSheet, rep.sheet_id)
+        db.rollback()
+        return sheet_out(sheet, note="该杯已报过错，返回原补冲单")
 
-        # 杯已作废（整组撤回时被连带作废）-> 指向同一张补冲单
-        if cup.status == "voided":
-            item = db.scalar(select(RepourItem).where(RepourItem.old_cup_id == cup.id))
-            if item is not None:
-                sheet = db.get(RepourSheet, item.sheet_id)
-                return sheet_out(sheet, note="该杯已作废，返回对应补冲单")
-            raise HTTPException(409, f"杯码 {cup.code} 已作废且无补冲记录")
+    # 杯已作废（整组撤回时被连带作废）-> 指向同一张补冲单
+    if cup.status == "voided":
+        item = db.scalar(select(RepourItem).where(RepourItem.old_cup_id == cup.id))
+        if item is not None:
+            sheet = db.get(RepourSheet, item.sheet_id)
+            db.rollback()
+            return sheet_out(sheet, note="该杯已作废，返回对应补冲单")
+        db.rollback()
+        raise HTTPException(409, f"杯码 {cup.code} 已作废且无补冲记录")
 
-        if cup.actual_batch_id is None:
-            raise HTTPException(409, f"杯码 {cup.code} 尚未登记实际用豆，无法判定配错")
-        if cup.actual_batch_id == cup.planned_batch_id:
-            raise HTTPException(409, f"杯码 {cup.code} 实际用豆与出杯单一致，不属于配错")
+    if cup.actual_batch_id is None:
+        db.rollback()
+        raise HTTPException(409, f"杯码 {cup.code} 尚未登记实际用豆，无法判定配错")
+    if cup.actual_batch_id == cup.planned_batch_id:
+        db.rollback()
+        raise HTTPException(409, f"杯码 {cup.code} 实际用豆与出杯单一致，不属于配错")
 
-        group = db.get(Group, cup.group_id)
-        batch_ids = list(batch_names(db).keys())
-        if group.status == "submitted":
-            sheet = full_withdrawal(db, group, cup, batch_ids)
-            note = "该组已交杯：撤回整组，三杯换码重冲；原摆法新组留给没领过杯的评员"
-        elif group.status == "open":
-            sheet = single_repour(db, group, cup)
-            note = "该组未交杯：只给错杯换码并按原位补冲，其余照旧"
-        else:
-            raise HTTPException(409, f"组 {group.id} 已撤回，不能报错")
+    group = db.get(Group, cup.group_id)
+    batch_ids = list(batch_names(db).keys())
+    if group.status == "submitted":
+        sheet = full_withdrawal(db, group, cup, batch_ids)
+        note = "该组已交杯：撤回整组，三杯换码重冲；原摆法新组留给没领过杯的评员"
+    elif group.status == "open":
+        sheet = single_repour(db, group, cup)
+        note = "该组未交杯：只给错杯换码并按原位补冲，其余照旧"
+    else:
+        db.rollback()
+        raise HTTPException(409, f"组 {group.id} 已撤回，不能报错")
 
-        db.add(ErrorReport(cup_id=cup.id, sheet_id=sheet.id))
+    db.add(ErrorReport(cup_id=cup.id, sheet_id=sheet.id))
+    try:
         db.commit()
-        return sheet_out(sheet, note=note)
+    except IntegrityError:
+        # 唯一约束兜底：极端情况下两个事务同时为同一杯建单，败者回滚并返回原单，
+        # 绝不留下第二张补冲单
+        db.rollback()
+        rep = db.scalar(select(ErrorReport).where(ErrorReport.cup_id == cup.id))
+        sheet = db.get(RepourSheet, rep.sheet_id)
+        return sheet_out(sheet, note="该杯已报过错，返回原补冲单")
+    return sheet_out(sheet, note=note)
 
 
 @app.get("/repour-sheets", response_model=list[RepourSheetOut], summary="补冲单列表")
@@ -275,22 +310,27 @@ def get_sheet(sheet_id: int, db: Session = Depends(get_db)):
 @app.post("/groups/{group_id}/claim", response_model=GroupOut,
           summary="没领过杯的评员领取补冲新组")
 def claim_group(group_id: int, payload: ClaimIn, db: Session = Depends(get_db)):
-    with STATE_LOCK:
-        group = db.get(Group, group_id)
-        if group is None:
-            raise HTTPException(404, f"组 {group_id} 不存在")
-        if group.taster_id is not None:
-            raise HTTPException(409, f"组 {group.id} 已指派给评员 {group.taster.name}")
-        if group.status != "open":
-            raise HTTPException(409, f"组 {group.id} 状态为 {group.status}，不能领取")
-        taster = db.get(Taster, payload.taster_id)
-        if taster is None:
-            raise HTTPException(404, f"评员 {payload.taster_id} 不存在")
-        received = db.scalar(
-            select(func.count(Cup.id)).join(Group).where(Group.taster_id == taster.id)
-        )
-        if received:
-            raise HTTPException(409, f"评员 {taster.name} 已领过杯，原摆法留给没领过杯的评员")
-        group.taster_id = taster.id
-        db.commit()
-        return group_out(group, batch_names(db))
+    begin_write(db)
+    group = db.get(Group, group_id)
+    if group is None:
+        db.rollback()
+        raise HTTPException(404, f"组 {group_id} 不存在")
+    if group.taster_id is not None:
+        db.rollback()
+        raise HTTPException(409, f"组 {group.id} 已指派给评员 {group.taster.name}")
+    if group.status != "open":
+        db.rollback()
+        raise HTTPException(409, f"组 {group.id} 状态为 {group.status}，不能领取")
+    taster = db.get(Taster, payload.taster_id)
+    if taster is None:
+        db.rollback()
+        raise HTTPException(404, f"评员 {payload.taster_id} 不存在")
+    received = db.scalar(
+        select(func.count(Cup.id)).join(Group).where(Group.taster_id == taster.id)
+    )
+    if received:
+        db.rollback()
+        raise HTTPException(409, f"评员 {taster.name} 已领过杯，原摆法留给没领过杯的评员")
+    group.taster_id = taster.id
+    db.commit()
+    return group_out(group, batch_names(db))

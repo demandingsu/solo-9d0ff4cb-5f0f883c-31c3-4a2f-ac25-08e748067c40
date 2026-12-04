@@ -1,11 +1,15 @@
-"""领域逻辑：种子数据、补冲操作、序列化。报错与交杯共用 STATE_LOCK 串行化，
-保证"按办成的先后处理"——锁内完成即办成，时间戳在完成时写入。"""
+"""领域逻辑：种子数据、补冲操作、序列化。
 
-import threading
+跨进程串行化不依赖进程内锁，而由数据库写事务保证（见 database.begin_write：
+SQLite 下为 BEGIN IMMEDIATE，立即持有写锁）。登记/交杯/报错都在同一个写事务内
+读取最新状态并完成变更，事务提交即"办成"，时间戳在提交时一并落库，因此两个
+服务进程共用同一个 SQLite 库时也按各笔实际生效的先后处理；事务内任何异常都会
+整体回滚，原杯码与组状态保持原样。"""
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .database import begin_write
 from .models import (
     Arrangement,
     Base,
@@ -18,8 +22,6 @@ from .models import (
     Taster,
     utcnow,
 )
-
-STATE_LOCK = threading.Lock()
 
 SEED_BATCHES = ["豆批A", "豆批B"]
 SEED_TASTERS = [f"评员{i}" for i in range(1, 7)]
@@ -162,11 +164,14 @@ def seed_if_empty(db: Session) -> bool:
     return True
 
 
-def reset_and_seed(db: Session, engine) -> None:
-    with STATE_LOCK:
-        Base.metadata.drop_all(engine)
-        Base.metadata.create_all(engine)
-        seed_if_empty(db)
+def reset_and_seed(db: Session) -> None:
+    # 整个重建+种子放在一个写事务内并走当前会话连接：既与其他进程的写操作互斥，
+    # 又避免另开引擎连接自己等自己的写锁；任一步失败整体回滚，表/杯码/组状态照旧
+    begin_write(db)
+    conn = db.connection()
+    Base.metadata.drop_all(conn, checkfirst=True)
+    Base.metadata.create_all(conn, checkfirst=True)
+    seed_if_empty(db)
 
 
 # ---------- 补冲 ----------
